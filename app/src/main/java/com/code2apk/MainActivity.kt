@@ -60,7 +60,7 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun App(s: AppState) {
-    BackHandler(s.screen == "settings" || (s.screen == "building" && s.error != null)) { s.screen = "home" }
+    BackHandler(s.screen in listOf("settings", "choose", "repo", "apk") || (s.screen == "working" && s.error != null)) { s.back() }
     val tree = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { u ->
         s.showSheet = false; if (u != null) s.importTree(u)
     }
@@ -71,11 +71,14 @@ fun App(s: AppState) {
         "splash" -> Splash(s)
         "home" -> Home(s)
         "settings" -> Settings(s)
-        "building" -> Building(s)
+        "choose" -> Choose(s)
+        "repo" -> RepoScreen(s)
+        "apk" -> ApkScreen(s)
+        "working" -> Working(s)
+        "pushed" -> Pushed(s)
         "done" -> Done(s)
     }
     if (s.showSheet) TypeSheet(s, { tree.launch(null) }, { zipL.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream")) })
-    if (s.showGit) GitDialog(s)
 }
 
 // ───── общие компоненты ─────
@@ -139,6 +142,35 @@ fun TopBar(title: String, onBack: (() -> Unit)?) {
     }
 }
 
+@Composable
+fun Opt(icon: ImageVector, t: String, sub: String, onClick: () -> Unit) {
+    val sh = RoundedCornerShape(16.dp)
+    Row(
+        Modifier.fillMaxWidth().padding(top = 10.dp).clip(sh).background(Bg).border(1.dp, Line, sh).clickable(onClick = onClick).padding(14.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(icon, null, tint = Blue, modifier = Modifier.size(36.dp))
+        Column(Modifier.padding(start = 14.dp)) {
+            Text(t, color = Color.White, fontWeight = FontWeight.SemiBold)
+            Text(sub, color = Muted, fontSize = 13.sp)
+        }
+    }
+}
+
+@Composable
+fun ProjCard(s: AppState) {
+    Panel(Modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Default.Folder, null, tint = Color(0xFF3B82F6), modifier = Modifier.size(42.dp))
+            Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                Text(s.projName, color = Color.White, fontWeight = FontWeight.SemiBold)
+                Text(s.projInfo, color = Muted, fontSize = 13.sp)
+            }
+            IconButton({ s.reset() }) { Icon(Icons.Default.Close, null, tint = Color.White) }
+        }
+    }
+}
+
 // ───── экраны ─────
 @Composable
 fun Splash(s: AppState) {
@@ -165,7 +197,7 @@ fun Home(s: AppState) {
                 Spacer(Modifier.width(8.dp))
                 Text("Code2APK", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
             }
-            IconButton({ s.screen = "settings" }) { Icon(Icons.Default.Settings, null, tint = Color.White) }
+            IconButton({ s.openSettings() }) { Icon(Icons.Default.Settings, null, tint = Color.White) }
         }
         Spacer(Modifier.height(24.dp))
         val dash = PathEffect.dashPathEffect(floatArrayOf(14f, 10f))
@@ -182,47 +214,23 @@ fun Home(s: AppState) {
             Text("Select a folder or ZIP archive\nwith your code", color = Muted, textAlign = TextAlign.Center, modifier = Modifier.padding(top = 6.dp))
         }
         Spacer(Modifier.height(20.dp))
-        if (s.projName != null) {
-            Panel(Modifier.fillMaxWidth()) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.Folder, null, tint = Color(0xFF3B82F6), modifier = Modifier.size(42.dp))
-                    Column(Modifier.weight(1f).padding(start = 12.dp)) {
-                        Text(s.projName!!, color = Color.White, fontWeight = FontWeight.SemiBold)
-                        Text(s.projInfo, color = Muted, fontSize = 13.sp)
-                    }
-                    IconButton({ s.reset() }) { Icon(Icons.Default.Close, null, tint = Color.White) }
-                }
-            }
+        if (s.projName.isNotEmpty()) {
+            ProjCard(s)
             Spacer(Modifier.height(16.dp))
-            PBtn("Build APK", Icons.Default.RocketLaunch) { s.build() }
+            PBtn("Continue") { s.screen = "choose" }
         } else {
             PBtn("Select Folder or ZIP", Icons.Default.FolderOpen) { s.showSheet = true }
-            Row(Modifier.fillMaxWidth().padding(vertical = 14.dp), verticalAlignment = Alignment.CenterVertically) {
-                HorizontalDivider(Modifier.weight(1f), color = Line)
-                Text("or", color = Muted, modifier = Modifier.padding(horizontal = 12.dp))
-                HorizontalDivider(Modifier.weight(1f), color = Line)
+            if (s.token.isEmpty()) {
+                Spacer(Modifier.height(16.dp))
+                Panel(Modifier.fillMaxWidth()) {
+                    Text("First add your GitHub login and token in Settings (gear icon).", color = Muted, fontSize = 13.sp)
+                }
             }
-            OBtn("Paste GitHub URL", Icons.Default.Link) { s.showGit = true }
             Spacer(Modifier.height(20.dp))
             Panel(Modifier.fillMaxWidth()) {
                 Text("Supported:", color = Color.White, fontSize = 13.sp)
                 Text("HTML · CSS · JS · React · Vue · Vite · Node · Gradle (native)", color = Muted, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))
             }
-        }
-    }
-}
-
-@Composable
-fun Opt(icon: ImageVector, t: String, sub: String, onClick: () -> Unit) {
-    val sh = RoundedCornerShape(16.dp)
-    Row(
-        Modifier.fillMaxWidth().padding(top = 10.dp).clip(sh).background(Bg).border(1.dp, Line, sh).clickable(onClick = onClick).padding(14.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Icon(icon, null, tint = Blue, modifier = Modifier.size(36.dp))
-        Column(Modifier.padding(start = 14.dp)) {
-            Text(t, color = Color.White, fontWeight = FontWeight.SemiBold)
-            Text(sub, color = Muted, fontSize = 13.sp)
         }
     }
 }
@@ -238,35 +246,47 @@ fun TypeSheet(s: AppState, onFiles: () -> Unit, onZip: () -> Unit) {
             }
             Opt(Icons.Default.Folder, "From Files", "Select a folder", onFiles)
             Opt(Icons.Default.FolderZip, "From ZIP Archive", "Select a ZIP file", onZip)
-            Opt(Icons.Default.Link, "From GitHub", "Paste repository URL") { s.showSheet = false; s.showGit = true }
         }
     }
 }
 
 @Composable
-fun GitDialog(s: AppState) {
-    var url by remember { mutableStateOf("") }
-    Dialog({ s.showGit = false }) {
-        val sh = RoundedCornerShape(24.dp)
-        Column(Modifier.clip(sh).background(Surf).border(1.dp, Line, sh).padding(18.dp)) {
-            Text("GitHub repository", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(bottom = 12.dp))
-            Field("https://github.com/user/repo", url) { url = it }
-            PBtn("Import") { s.showGit = false; if (url.isNotBlank()) s.importGit(url.trim()) }
-        }
+fun Choose(s: AppState) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp)) {
+        TopBar("Project ready") { s.back() }
+        ProjCard(s)
+        Spacer(Modifier.height(20.dp))
+        Text("What do you want to do?", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+        Opt(Icons.Default.CloudUpload, "Just upload", "Push the files to a GitHub repository") { s.mode = "push"; s.screen = "repo" }
+        Opt(Icons.Default.RocketLaunch, "Build APK", "Upload and get an Android app") { s.mode = "apk"; s.screen = "apk" }
     }
 }
 
 @Composable
-fun Settings(s: AppState) {
+fun RepoScreen(s: AppState) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp)) {
+        TopBar("Upload to GitHub") { s.back() }
+        ProjCard(s)
+        Spacer(Modifier.height(16.dp))
+        Panel(Modifier.fillMaxWidth()) {
+            Field("Repository link (ends with .git)", s.repoUrl) { s.repoUrl = it }
+            Text("The repository must already exist on GitHub. Files are added in one commit.", color = Muted, fontSize = 12.sp)
+        }
+        Spacer(Modifier.height(18.dp))
+        PBtn("Upload", Icons.Default.CloudUpload) { s.startPush() }
+    }
+}
+
+@Composable
+fun ApkScreen(s: AppState) {
     val iconL = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { u -> if (u != null) s.setIcon(u) }
     val bmp = remember(s.icon) { s.icon?.let { android.graphics.BitmapFactory.decodeByteArray(it, 0, it.size).asImageBitmap() } }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
-        TopBar("Settings") { s.screen = "home" }
+        TopBar("Build APK") { s.back() }
         Panel(Modifier.fillMaxWidth()) {
-            Text("App Details", color = Color.White, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(bottom = 10.dp))
             Field("App Name", s.appName) { s.appName = it }
-            Field("Package Name", s.pkg) { s.pkg = it.trim() }
             Field("Version", s.version) { s.version = it.trim() }
+            Field("Package (empty = auto)", s.pkg) { s.pkg = it.trim() }
         }
         Spacer(Modifier.height(16.dp))
         Text("App Icon", color = Color.White, fontWeight = FontWeight.SemiBold)
@@ -279,19 +299,37 @@ fun Settings(s: AppState) {
             OBtn("Change Icon", null, Modifier.weight(1f)) { iconL.launch("image/*") }
         }
         Panel(Modifier.fillMaxWidth()) {
-            Text("Advanced Options", color = Color.White, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(bottom = 6.dp))
             ToggleRow("Enable Splash Screen", s.splash) { s.splash = it }
             ToggleRow("Enable Full Screen", s.full) { s.full = it }
         }
         Spacer(Modifier.height(16.dp))
         Panel(Modifier.fillMaxWidth()) {
-            Text("GitHub Build (Actions)", color = Color.White, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(bottom = 10.dp))
-            Field("Personal access token", s.token, true) { s.token = it }
-            Field("Repository (user/repo)", s.repo) { s.repo = it.trim() }
-            Text("Token scopes: repo + workflow. The repo must contain this project's workflows.", color = Muted, fontSize = 12.sp)
+            Field("Repository link (ends with .git)", s.repoUrl) { s.repoUrl = it }
+            Text("Files and the APK builder are uploaded here, then GitHub Actions builds the APK.", color = Muted, fontSize = 12.sp)
         }
         Spacer(Modifier.height(18.dp))
-        PBtn("Save Settings") { s.save(); s.screen = "home" }
+        PBtn("Build APK", Icons.Default.RocketLaunch) { s.startBuild() }
+    }
+}
+
+@Composable
+fun Settings(s: AppState) {
+    var login by remember { mutableStateOf(s.login) }
+    var tok by remember { mutableStateOf("") }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
+        TopBar("Settings") { s.back() }
+        Panel(Modifier.fillMaxWidth()) {
+            Text("GitHub", color = Color.White, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(bottom = 10.dp))
+            Field("Login", login) { login = it }
+            Field(if (s.token.isNotEmpty()) "Token (saved - leave empty to keep)" else "Token", tok, true) { tok = it }
+            Text("The token is stored encrypted on this device (Android Keystore) and is only sent to GitHub. Needs repo + workflow permissions.", color = Muted, fontSize = 12.sp)
+        }
+        Spacer(Modifier.height(18.dp))
+        PBtn("Save Settings") { s.saveAuth(login, tok) }
+        if (s.token.isNotEmpty()) {
+            Spacer(Modifier.height(12.dp))
+            OBtn("Remove token", Icons.Default.Delete) { s.removeToken() }
+        }
     }
 }
 
@@ -311,43 +349,59 @@ fun StepRow(label: String, st: String?) {
 }
 
 @Composable
-fun Building(s: AppState) {
+fun Working(s: AppState) {
     val p by animateFloatAsState(s.progress, label = "p")
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-        TopBar("Building APK", if (s.error != null) ({ s.screen = "home" }) else null)
+        TopBar(if (s.mode == "push") "Uploading" else "Building APK", if (s.error != null) ({ s.back() }) else null)
         Spacer(Modifier.height(10.dp))
         Box(Modifier.size(200.dp), Alignment.Center) {
             Canvas(Modifier.fillMaxSize().padding(10.dp)) {
                 drawArc(Line, 0f, 360f, false, style = Stroke(18f))
                 drawArc(Brush.linearGradient(listOf(Pri, PriL)), -90f, 360f * p, false, style = Stroke(18f, cap = StrokeCap.Round))
             }
-            Icon(Icons.Default.Settings, null, tint = Color.White, modifier = Modifier.size(56.dp))
+            Icon(if (s.mode == "push") Icons.Default.CloudUpload else Icons.Default.Settings, null, tint = Color.White, modifier = Modifier.size(56.dp))
         }
         Text("${(p * 100).toInt()}%", color = Color.White, fontSize = 40.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 14.dp))
-        Text(if (s.error != null) "Build failed" else s.status.ifEmpty { "Generating APK…" }, color = Muted)
+        Text(if (s.error != null) "Failed" else s.status.ifEmpty { "Working…" }, color = Muted)
         Spacer(Modifier.height(24.dp))
-        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-            StepRow("Parsing project files", s.steps["Parsing project files"])
-            StepRow("Building resources", s.steps["Building resources"])
-            StepRow("Compiling APK", s.steps["Compiling APK"])
-            StepRow("Finalizing", s.steps["Finalizing"])
+        if (s.mode == "apk") {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                StepRow("Parsing project files", s.steps["Parsing project files"])
+                StepRow("Building resources", s.steps["Building resources"])
+                StepRow("Compiling APK", s.steps["Compiling APK"])
+                StepRow("Publishing", s.steps["Publishing"])
+            }
+            Spacer(Modifier.height(24.dp))
         }
-        Spacer(Modifier.height(24.dp))
         if (s.error != null) {
             Panel(Modifier.fillMaxWidth()) { Text(s.error!!, color = Color(0xFFFF6B6B)) }
             Spacer(Modifier.height(14.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                OBtn("Settings", null, Modifier.weight(1f)) { s.screen = "settings" }
-                Box(Modifier.weight(1f)) { PBtn("Retry") { s.build() } }
+                OBtn("Settings", null, Modifier.weight(1f)) { s.openSettings() }
+                Box(Modifier.weight(1f)) { PBtn("Retry") { if (s.mode == "push") s.startPush() else s.startBuild() } }
             }
         } else {
             Panel(Modifier.fillMaxWidth()) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Default.Lightbulb, null, tint = PriL)
-                    Text("This may take a few minutes…", color = Muted, modifier = Modifier.padding(start = 12.dp))
+                    Text("Keep the app open. This may take a few minutes…", color = Muted, modifier = Modifier.padding(start = 12.dp))
                 }
             }
         }
+    }
+}
+
+@Composable
+fun Pushed(s: AppState) {
+    Column(Modifier.fillMaxSize().padding(24.dp), Arrangement.Center, Alignment.CenterHorizontally) {
+        Box(Modifier.size(120.dp).clip(CircleShape).background(Ok), Alignment.Center) {
+            Icon(Icons.Default.Check, null, tint = Color.White, modifier = Modifier.size(70.dp))
+        }
+        Text("Uploaded!", color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 24.dp))
+        Text("Your files are on GitHub.", color = Muted, textAlign = TextAlign.Center, modifier = Modifier.padding(top = 8.dp, bottom = 28.dp))
+        PBtn("Open on GitHub", Icons.Default.Link) { s.openUrl(s.resultUrl) }
+        Spacer(Modifier.height(12.dp))
+        OBtn("Done", Icons.Default.Refresh) { s.reset() }
     }
 }
 

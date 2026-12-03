@@ -17,52 +17,78 @@ import androidx.compose.runtime.*
 import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
 import kotlinx.coroutines.*
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
-import java.util.zip.ZipEntry
-import java.util.zip.ZipFile
-import java.util.zip.ZipOutputStream
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
+import java.util.zip.ZipInputStream
+
+val SKIP_DIRS = setOf(".git", "node_modules", ".gradle", "__MACOSX")
+
+fun autoPkg(name: String): String {
+    var x = name.lowercase().filter { it in 'a'..'z' || it in '0'..'9' }
+    if (x.isEmpty()) x = "app"
+    if (x[0].isDigit()) x = "a$x"
+    return "com.c2a.$x"
+}
 
 class AppState(val ctx: Context) {
     private val p = ctx.getSharedPreferences("c2a", 0)
 
     var screen by mutableStateOf("splash")
+    var prev = "home"
     var showSheet by mutableStateOf(false)
-    var showGit by mutableStateOf(false)
     var busy by mutableStateOf(false)
+    var mode by mutableStateOf("apk") // push | apk
 
-    var projName by mutableStateOf<String?>(null)
+    var projName by mutableStateOf("")
     var projInfo by mutableStateOf("")
 
-    var appName by mutableStateOf(p.getString("name", "My App")!!)
-    var pkg by mutableStateOf(p.getString("pkg", "com.example.myapp")!!)
+    var login by mutableStateOf(p.getString("login", "")!!)
+    var token by mutableStateOf(Secure.load(ctx))
+    var repoUrl by mutableStateOf(p.getString("repo", "")!!)
+
+    var appName by mutableStateOf("My App")
+    var pkg by mutableStateOf("")
     var version by mutableStateOf(p.getString("ver", "1.0.0")!!)
     var splash by mutableStateOf(p.getBoolean("splash", true))
     var full by mutableStateOf(p.getBoolean("full", false))
-    var token by mutableStateOf(p.getString("token", "")!!)
-    var repo by mutableStateOf(p.getString("repo", "")!!)
     var icon by mutableStateOf<ByteArray?>(null)
 
     var progress by mutableStateOf(0f)
     var status by mutableStateOf("")
     var error by mutableStateOf<String?>(null)
     val steps = mutableStateMapOf<String, String>()
+    var resultUrl = ""
     var apk: File? = null
 
-    val zip get() = File(ctx.cacheDir, "project.zip")
+    val stageDir get() = File(ctx.cacheDir, "stage")
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     fun save() {
-        p.edit().putString("name", appName).putString("pkg", pkg).putString("ver", version)
-            .putBoolean("splash", splash).putBoolean("full", full)
-            .putString("token", token).putString("repo", repo).apply()
+        p.edit().putString("repo", repoUrl).putString("ver", version)
+            .putBoolean("splash", splash).putBoolean("full", full).apply()
     }
 
     fun toast(s: String) = Handler(Looper.getMainLooper()).post { Toast.makeText(ctx, s, Toast.LENGTH_LONG).show() }
+
+    fun openSettings() { prev = screen; screen = "settings" }
+
+    fun back() {
+        when (screen) {
+            "settings" -> screen = prev
+            "choose" -> screen = "home"
+            "repo", "apk" -> screen = "choose"
+            "working" -> screen = if (mode == "push") "repo" else "apk"
+            else -> screen = "home"
+        }
+    }
 
     private fun launchIo(b: suspend () -> Unit) {
         scope.launch(Dispatchers.IO) {
@@ -71,48 +97,78 @@ class AppState(val ctx: Context) {
         }
     }
 
-    private fun finishImport(name: String) {
-        val n = ZipFile(zip).use { z -> z.entries().asSequence().count { !it.isDirectory } }
-        projInfo = "%.1f MB · %d files".format(zip.length() / 1048576.0, n)
-        projName = name
-        if (appName == "My App") appName = name
-    }
-
-    fun importZip(uri: Uri) = launchIo {
-        var name = "Project"
-        ctx.contentResolver.query(uri, null, null, null, null)?.use {
-            if (it.moveToFirst()) name = it.getString(it.getColumnIndexOrThrow(OpenableColumns.DISPLAY_NAME)).removeSuffix(".zip")
-        }
-        zip.delete()
-        ctx.contentResolver.openInputStream(uri)!!.use { i -> zip.outputStream().use { i.copyTo(it) } }
-        finishImport(name)
-    }
+    // ───── импорт: папка / ZIP -> файлы в stageDir ─────
+    private fun resetStage() { stageDir.deleteRecursively(); stageDir.mkdirs() }
 
     fun importTree(uri: Uri) = launchIo {
-        val root = DocumentFile.fromTreeUri(ctx, uri)!!
-        ZipOutputStream(zip.outputStream().buffered()).use { z -> addDir(z, root, "") }
+        resetStage()
+        val root = DocumentFile.fromTreeUri(ctx, uri) ?: throw IOException("Cannot open folder")
+        copyDoc(root, stageDir)
         finishImport(root.name ?: "Project")
     }
 
-    private fun addDir(z: ZipOutputStream, d: DocumentFile, prefix: String) {
+    private fun copyDoc(d: DocumentFile, out: File) {
+        out.mkdirs()
         for (f in d.listFiles()) {
             val n = f.name ?: continue
             if (f.isDirectory) {
-                if (n != ".git" && n != "node_modules" && n != ".gradle") addDir(z, f, "$prefix$n/")
+                if (n !in SKIP_DIRS) copyDoc(f, File(out, n))
             } else {
-                z.putNextEntry(ZipEntry("$prefix$n"))
-                ctx.contentResolver.openInputStream(f.uri)?.use { it.copyTo(z) }
-                z.closeEntry()
+                ctx.contentResolver.openInputStream(f.uri)?.use { i -> File(out, n).outputStream().use { o -> i.copyTo(o) } }
             }
         }
     }
 
-    fun importGit(url: String) = launchIo {
-        val m = Regex("github\\.com[/:]([^/]+)/([^/#?]+)").find(url) ?: throw IOException("Bad GitHub URL")
-        val o = m.groupValues[1]
-        val r = m.groupValues[2].removeSuffix(".git")
-        Gh.download("https://api.github.com/repos/$o/$r/zipball", token.trim(), zip)
-        finishImport(r)
+    fun importZip(uri: Uri) = launchIo {
+        resetStage()
+        var name = "Project"
+        ctx.contentResolver.query(uri, null, null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (i >= 0) name = c.getString(i).substringBeforeLast('.')
+            }
+        }
+        val root = stageDir.canonicalPath + File.separator
+        val input = ctx.contentResolver.openInputStream(uri) ?: throw IOException("Cannot open ZIP")
+        ZipInputStream(input.buffered()).use { z ->
+            var e = z.nextEntry
+            while (e != null) {
+                val entryName = e.name.replace('\\', '/')
+                val parts = entryName.split('/')
+                if (!e.isDirectory && parts.none { it in SKIP_DIRS }) {
+                    val out = File(stageDir, entryName)
+                    if (!out.canonicalPath.startsWith(root)) throw IOException("Bad path in ZIP")
+                    out.parentFile?.mkdirs()
+                    out.outputStream().use { o -> z.copyTo(o) }
+                }
+                e = z.nextEntry
+            }
+        }
+        flatten()
+        finishImport(name)
+    }
+
+    private fun flatten() {
+        val kids = stageDir.listFiles() ?: return
+        if (kids.size == 1 && kids[0].isDirectory) {
+            val tmp = File(ctx.cacheDir, "stage_tmp")
+            tmp.deleteRecursively()
+            kids[0].renameTo(tmp)
+            stageDir.deleteRecursively()
+            tmp.renameTo(stageDir)
+        }
+    }
+
+    private fun finishImport(name: String) {
+        val files = stageDir.walkTopDown().filter { it.isFile }.toList()
+        if (files.isEmpty()) throw IOException("No files found")
+        val size = files.sumOf { it.length() }
+        projInfo = "%.1f MB · %d files".format(size / 1048576.0, files.size)
+        projName = name
+        appName = name
+        pkg = ""
+        icon = null
+        screen = "choose"
     }
 
     fun setIcon(uri: Uri) = launchIo {
@@ -121,26 +177,63 @@ class AppState(val ctx: Context) {
         icon = ByteArrayOutputStream().also { s.compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
     }
 
-    fun build() {
-        error = null; progress = 0f; status = ""; steps.clear(); screen = "building"
+    // ───── настройки GitHub ─────
+    fun saveAuth(l: String, t: String) = launchIo {
+        val newTok = t.trim().ifEmpty { token }
+        if (newTok.isEmpty()) throw IOException("Enter your GitHub token")
+        val who = Gh.verify(newTok)
+        login = l.trim().ifEmpty { who }
+        p.edit().putString("login", login).apply()
+        Secure.save(ctx, newTok)
+        token = newTok
+        if (login.equals(who, true)) toast("Connected as $who") else toast("Token belongs to $who")
+        screen = prev
+    }
+
+    fun removeToken() { Secure.save(ctx, ""); token = ""; toast("Token removed") }
+
+    // ───── действия ─────
+    private fun begin(m: String) {
+        save(); mode = m; error = null; progress = 0f; status = ""; steps.clear(); screen = "working"
+    }
+
+    fun startPush() {
+        begin("push")
+        scope.launch(Dispatchers.IO) {
+            try {
+                val r = Gh.push(this@AppState, false)
+                resultUrl = "https://github.com/${r.slug}/tree/${r.branch}"
+                screen = "pushed"
+            } catch (e: Exception) { error = e.message ?: e.toString() }
+        }
+    }
+
+    fun startBuild() {
+        begin("apk")
         scope.launch(Dispatchers.IO) {
             try { Gh.build(this@AppState); screen = "done" }
             catch (e: Exception) { error = e.message ?: e.toString() }
         }
     }
 
-    fun reset() { projName = null; zip.delete(); steps.clear(); error = null; screen = "home" }
+    fun reset() {
+        projName = ""; stageDir.deleteRecursively(); steps.clear(); error = null; icon = null; screen = "home"
+    }
+
+    fun openUrl(u: String) {
+        ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(u)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }
 
     fun installApk() {
         val f = apk ?: return
-        val name = appName.replace(Regex("[^\\w.-]"), "_") + ".apk"
+        val name = appName.replace(Regex("[^\\w.-]"), "_") + "-" + version + ".apk"
         val v = ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, name)
             put(MediaStore.Downloads.MIME_TYPE, "application/vnd.android.package-archive")
             put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
         }
         ctx.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v)?.let { u ->
-            ctx.contentResolver.openOutputStream(u)?.use { o -> f.inputStream().use { it.copyTo(o) } }
+            ctx.contentResolver.openOutputStream(u)?.use { o -> f.inputStream().use { i -> i.copyTo(o) } }
         }
         toast("Saved: Downloads/$name")
         val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fp", f)
@@ -151,8 +244,19 @@ class AppState(val ctx: Context) {
     }
 }
 
+data class Resp(val code: Int, val text: String, val retry: Int = 0)
+class Item(val path: String, val size: Long, val read: () -> ByteArray)
+class PushResult(val slug: String, val branch: String, val sha: String)
+
 object Gh {
-    private fun req(m: String, url: String, tok: String, body: String? = null): Pair<Int, String> {
+    private const val WF = ".github/workflows/build-apk.yml"
+    private const val MAX_FILE = 20L * 1024 * 1024
+    private const val INLINE_MAX = 2 * 1024 * 1024
+    private const val BATCH_BYTES = 2_500_000L
+    private const val BATCH_COUNT = 300
+    private val SECRET = Regex("ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|gho_[A-Za-z0-9]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----")
+
+    private fun req(m: String, url: String, tok: String, body: String? = null): Resp {
         val c = URL(url).openConnection() as HttpURLConnection
         c.requestMethod = m
         c.connectTimeout = 30000
@@ -169,8 +273,179 @@ object Gh {
         }
         val code = c.responseCode
         val text = (if (code < 400) c.inputStream else c.errorStream)?.bufferedReader()?.use { it.readText() } ?: ""
+        val retry = c.getHeaderField("Retry-After")?.toIntOrNull() ?: 0
         c.disconnect()
-        return code to text
+        return Resp(code, text, retry)
+    }
+
+    // с повторами при лимитах GitHub
+    private fun call(m: String, url: String, tok: String, body: String? = null): Resp {
+        var r = req(m, url, tok, body)
+        var tries = 0
+        while ((r.code == 429 || (r.code == 403 && r.text.contains("rate limit", true)) || r.code in 500..503) && tries < 6) {
+            val wait = if (r.code >= 500) 3000L else maxOf(r.retry, 30) * 1000L
+            Thread.sleep(wait)
+            r = req(m, url, tok, body)
+            tries++
+        }
+        return r
+    }
+
+    fun verify(tok: String): String {
+        val r = req("GET", "https://api.github.com/user", tok)
+        if (r.code != 200) throw IOException("GitHub rejected the token (${r.code})")
+        return JSONObject(r.text).getString("login")
+    }
+
+    fun slug(input: String, login: String): String? {
+        val u = input.trim().trimEnd('/')
+        val m = Regex("^(?:https?://)?(?:www\\.)?github\\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\\.git)?$").find(u)
+        if (m != null) return m.groupValues[1] + "/" + m.groupValues[2]
+        if (Regex("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$").matches(u)) return u.removeSuffix(".git")
+        if (login.isNotBlank() && Regex("^[A-Za-z0-9_.-]+$").matches(u)) return login + "/" + u.removeSuffix(".git")
+        return null
+    }
+
+    private fun asText(b: ByteArray): String? {
+        if (b.any { it.toInt() == 0 }) return null
+        return try {
+            Charsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+                .decode(ByteBuffer.wrap(b)).toString()
+        } catch (e: CharacterCodingException) { null }
+    }
+
+    private fun bytesItem(path: String, b: ByteArray) = Item(path, b.size.toLong()) { b }
+
+    private fun builderItems(ctx: Context, path: String, out: MutableMap<String, Item>) {
+        val kids = ctx.assets.list(path)
+        if (kids == null || kids.isEmpty()) {
+            try {
+                val b = ctx.assets.open(path).use { it.readBytes() }
+                val rel = path.removePrefix("builder/")
+                val mapped = when {
+                    rel.startsWith("github/") -> ".github/" + rel.removePrefix("github/")
+                    rel.startsWith("c2a/") -> ".c2a/" + rel.removePrefix("c2a/")
+                    else -> rel
+                }
+                out[mapped] = bytesItem(mapped, b)
+            } catch (e: IOException) { }
+            return
+        }
+        for (k in kids) builderItems(ctx, "$path/$k", out)
+    }
+
+    fun push(s: AppState, withBuilder: Boolean): PushResult {
+        fun prog(x: Float) { s.progress = if (withBuilder) x * 0.4f else x }
+        val tok = s.token.trim()
+        if (tok.isEmpty()) throw IOException("Add your GitHub token in Settings first")
+        val slug = slug(s.repoUrl, s.login) ?: throw IOException("Repository link must look like https://github.com/USER/REPO.git")
+        val base = "https://api.github.com/repos/$slug"
+
+        s.status = "Connecting to GitHub…"; prog(0.02f)
+        val r0 = req("GET", base, tok)
+        if (r0.code == 401) throw IOException("GitHub rejected the token (401). Check Settings.")
+        if (r0.code == 404) throw IOException("Repository $slug not found. Create it on GitHub first.")
+        if (r0.code != 200) throw IOException("GitHub error ${r0.code}")
+        val branch = JSONObject(r0.text).getString("default_branch")
+
+        // что заливаем
+        val items = LinkedHashMap<String, Item>()
+        for (f in s.stageDir.walkTopDown().filter { it.isFile }) {
+            val rel = f.relativeTo(s.stageDir).invariantSeparatorsPath
+            val nm = rel.substringAfterLast('/')
+            if (nm == ".env" || nm.endsWith(".pem") || nm.endsWith(".jks") || nm.endsWith(".keystore"))
+                throw IOException("Sensitive file in project: $rel. Remove it and try again.")
+            items[rel] = Item(rel, f.length()) { f.readBytes() }
+        }
+        if (withBuilder) {
+            val pkg = s.pkg.trim().ifEmpty { autoPkg(s.appName) }
+            if (!Regex("[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+").matches(pkg)) throw IOException("Package must look like com.name.app")
+            if (!Regex("[0-9A-Za-z._-]+").matches(s.version)) throw IOException("Version: only letters, digits, . _ -")
+            builderItems(s.ctx, "builder", items)
+            val cfg = JSONObject().put("name", s.appName).put("package", pkg).put("version", s.version)
+                .put("splash", s.splash).put("fullscreen", s.full).toString().toByteArray()
+            items[".c2a/config.json"] = bytesItem(".c2a/config.json", cfg)
+            s.icon?.let { items[".c2a/icon.img"] = bytesItem(".c2a/icon.img", it) }
+        }
+        if (items.isEmpty()) throw IOException("Nothing to upload")
+
+        // последний коммит ветки (или первый коммит, если репозиторий пустой)
+        val parent: String
+        val baseTree: String?
+        val r1 = req("GET", "$base/git/ref/heads/$branch", tok)
+        if (r1.code == 200) {
+            parent = JSONObject(r1.text).getJSONObject("object").getString("sha")
+            val rc = req("GET", "$base/git/commits/$parent", tok)
+            if (rc.code != 200) throw IOException("Cannot read repository (${rc.code})")
+            baseTree = JSONObject(rc.text).getJSONObject("tree").getString("sha")
+        } else {
+            val init = JSONObject().put("message", "Initial commit")
+                .put("content", Base64.encodeToString("c2a\n".toByteArray(), Base64.NO_WRAP)).toString()
+            val r2 = req("PUT", "$base/contents/.gitkeep", tok, init)
+            if (r2.code !in 200..201) throw IOException("Cannot initialise empty repository (${r2.code})")
+            parent = JSONObject(r2.text).getJSONObject("commit").getString("sha")
+            baseTree = null
+        }
+
+        // файлы: текст — прямо в дерево, бинарники — через blobs; дерево собираем порциями
+        var tree: String? = baseTree
+        val batch = ArrayList<JSONObject>()
+        var batchBytes = 0L
+        fun flush() {
+            if (batch.isEmpty()) return
+            val arr = JSONArray()
+            for (e in batch) arr.put(e)
+            val o = JSONObject()
+            tree?.let { o.put("base_tree", it) }
+            o.put("tree", arr)
+            val rt = call("POST", "$base/git/trees", tok, o.toString())
+            if (rt.code != 201) throw IOException("Cannot create tree (${rt.code}): ${rt.text.take(160)}")
+            tree = JSONObject(rt.text).getString("sha")
+            batch.clear(); batchBytes = 0L
+        }
+
+        val total = items.size
+        var n = 0
+        for (item in items.values) {
+            if (item.size > MAX_FILE) throw IOException("File is larger than 20 MB: ${item.path}")
+            val b = item.read()
+            val text = if (b.isNotEmpty() && b.size <= INLINE_MAX) asText(b) else null
+            val entry = JSONObject().put("path", item.path).put("mode", "100644").put("type", "blob")
+            if (text != null) {
+                if (text.contains(tok) || SECRET.containsMatchIn(text))
+                    throw IOException("A token/secret key was found in ${item.path}. Upload stopped.")
+                entry.put("content", text)
+                batchBytes += text.length
+            } else {
+                val body = JSONObject().put("content", Base64.encodeToString(b, Base64.NO_WRAP)).put("encoding", "base64").toString()
+                val rb = call("POST", "$base/git/blobs", tok, body)
+                if (rb.code != 201) throw IOException("Upload failed for ${item.path} (${rb.code})")
+                entry.put("sha", JSONObject(rb.text).getString("sha"))
+            }
+            batch.add(entry)
+            if (batchBytes >= BATCH_BYTES || batch.size >= BATCH_COUNT) flush()
+            n++
+            s.status = "Uploading files… $n/$total"
+            prog(0.05f + 0.8f * n / total)
+        }
+        flush()
+        val finalTree = tree ?: throw IOException("Nothing to upload")
+
+        s.status = "Creating commit…"; prog(0.9f)
+        val msg = if (withBuilder) "Add project + APK builder (Code2APK)" else "Upload via Code2APK"
+        val cb = JSONObject().put("message", msg).put("tree", finalTree).put("parents", JSONArray().put(parent)).toString()
+        val rcm = call("POST", "$base/git/commits", tok, cb)
+        if (rcm.code != 201) throw IOException("Cannot create commit (${rcm.code}): ${rcm.text.take(160)}")
+        val sha = JSONObject(rcm.text).getString("sha")
+        val ru = call("PATCH", "$base/git/refs/heads/$branch", tok, JSONObject().put("sha", sha).toString())
+        if (ru.code != 200) {
+            val hint = if (ru.text.contains("workflow", true)) " The token needs the 'workflow' permission." else ""
+            throw IOException("Cannot update branch (${ru.code}).$hint ${ru.text.take(120)}")
+        }
+        prog(1f)
+        return PushResult(slug, branch, sha)
     }
 
     fun download(url: String, tok: String, out: File) {
@@ -186,67 +461,52 @@ object Gh {
                 u = c.getHeaderField("Location"); auth = false; c.disconnect(); return@repeat
             }
             if (code >= 400) throw IOException("Download HTTP $code")
-            c.inputStream.use { i -> out.outputStream().use { i.copyTo(it) } }
+            c.inputStream.use { i -> out.outputStream().use { o -> i.copyTo(o) } }
             return
         }
         throw IOException("Too many redirects")
     }
 
-    private fun put(base: String, path: String, data: ByteArray, tok: String) {
-        val body = JSONObject().put("message", "job $path")
-            .put("content", Base64.encodeToString(data, Base64.NO_WRAP)).toString()
-        val (c, t) = req("PUT", "$base/contents/$path", tok, body)
-        if (c !in 200..201) throw IOException("Upload failed $c: ${t.take(150)}")
-    }
-
     fun build(s: AppState) {
-        s.save()
-        val repo = s.repo.trim()
+        val r = push(s, true)
         val tok = s.token.trim()
-        if (!Regex("[\\w.-]+/[\\w.-]+").matches(repo) || tok.isEmpty())
-            throw IOException("Open Settings and set GitHub token + repository (user/repo)")
-        if (s.zip.length() > 40L * 1024 * 1024) throw IOException("Project is larger than 40 MB")
-        val base = "https://api.github.com/repos/$repo"
+        val base = "https://api.github.com/repos/${r.slug}"
 
-        val (c0, t0) = req("GET", base, tok)
-        if (c0 != 200) throw IOException("GitHub $c0 — check token / repository")
-        val branch = JSONObject(t0).getString("default_branch")
-        val id = java.lang.Long.toString(System.currentTimeMillis(), 36)
-
-        s.status = "Uploading project…"; s.progress = 0.02f
-        put(base, "jobs/$id/project.zip", s.zip.readBytes(), tok)
-        s.icon?.let { put(base, "jobs/$id/icon.png", it, tok) }
-        s.progress = 0.08f
-        val cfg = JSONObject().put("name", s.appName).put("package", s.pkg).put("version", s.version)
-            .put("splash", s.splash).put("fullscreen", s.full)
-        put(base, "jobs/$id/config.json", cfg.toString().toByteArray(), tok)
-
-        val (c1, t1) = req(
-            "POST", "$base/actions/workflows/build-user-apk.yml/dispatches", tok,
-            JSONObject().put("ref", branch).put("inputs", JSONObject().put("job", id)).toString()
-        )
-        if (c1 != 204) throw IOException("Workflow dispatch failed $c1: ${t1.take(150)}")
-        s.status = "Generating APK…"; s.progress = 0.1f
+        s.status = "Starting build…"; s.progress = 0.4f
+        var code = 0
+        for (i in 0 until 8) {
+            val d = req("POST", "$base/actions/workflows/build-apk.yml/dispatches", tok, JSONObject().put("ref", r.branch).toString())
+            code = d.code
+            if (code == 204) break
+            Thread.sleep(5000)
+        }
+        if (code != 204) throw IOException("Cannot start the build ($code). Enable Actions in the repository and give the token the 'workflow' permission.")
 
         var runId = 0L
-        var htmlUrl = ""
-        var finished = false
-        for (i in 0 until 900) {
+        var runUrl = ""
+        for (i in 0 until 30) {
             Thread.sleep(4000)
-            if (runId == 0L) {
-                val (c, t) = req("GET", "$base/actions/workflows/build-user-apk.yml/runs?event=workflow_dispatch&per_page=10", tok)
-                if (c == 200) {
-                    val a = JSONObject(t).getJSONArray("workflow_runs")
-                    for (k in 0 until a.length()) {
-                        val r = a.getJSONObject(k)
-                        if (r.optString("display_title") == "Build $id") { runId = r.getLong("id"); htmlUrl = r.getString("html_url") }
-                    }
+            val q = req("GET", "$base/actions/runs?head_sha=${r.sha}&event=workflow_dispatch&per_page=10", tok)
+            if (q.code == 200) {
+                val a = JSONObject(q.text).getJSONArray("workflow_runs")
+                var best = ""
+                for (k in 0 until a.length()) {
+                    val x = a.getJSONObject(k)
+                    val created = x.getString("created_at")
+                    if (x.optString("path") == WF && created > best) { best = created; runId = x.getLong("id"); runUrl = x.getString("html_url") }
                 }
-                continue
             }
-            val (c, t) = req("GET", "$base/actions/runs/$runId/jobs", tok)
-            if (c != 200) continue
-            val jobs = JSONObject(t).getJSONArray("jobs")
+            if (runId != 0L) break
+        }
+        if (runId == 0L) throw IOException("Build run not found. Check the Actions tab of the repository.")
+
+        s.status = "Generating APK…"
+        var finished = false
+        for (i in 0 until 600) {
+            Thread.sleep(4000)
+            val q = req("GET", "$base/actions/runs/$runId/jobs", tok)
+            if (q.code != 200) continue
+            val jobs = JSONObject(q.text).getJSONArray("jobs")
             if (jobs.length() == 0) continue
             val j = jobs.getJSONObject(0)
             val st = j.getJSONArray("steps")
@@ -257,19 +517,21 @@ object Gh {
                 if (completed) done++
                 s.steps[x.getString("name")] = if (completed) "done" else x.getString("status")
             }
-            s.progress = 0.1f + 0.88f * done / maxOf(1, st.length())
+            s.progress = 0.4f + 0.58f * done / maxOf(1, st.length())
             if (j.getString("status") == "completed") {
-                if (j.optString("conclusion") != "success") throw IOException("Build failed. Logs: $htmlUrl")
+                if (j.optString("conclusion") != "success") throw IOException("Build failed. Logs: $runUrl")
                 finished = true
                 break
             }
         }
-        if (!finished) throw IOException("Timeout waiting for build")
+        if (!finished) throw IOException("Timeout waiting for the build. Logs: $runUrl")
 
         s.status = "Downloading APK…"
-        val (c2, t2) = req("GET", "$base/releases/tags/job-$id", tok)
-        if (c2 != 200) throw IOException("Release not found ($c2)")
-        val assetUrl = JSONObject(t2).getJSONArray("assets").getJSONObject(0).getString("url")
+        val rr = req("GET", "$base/actions/runs/$runId", tok)
+        val num = JSONObject(rr.text).getInt("run_number")
+        val rel = req("GET", "$base/releases/tags/apk-$num", tok)
+        if (rel.code != 200) throw IOException("Release not found (${rel.code})")
+        val assetUrl = JSONObject(rel.text).getJSONArray("assets").getJSONObject(0).getString("url")
         val dir = File(s.ctx.cacheDir, "apk").apply { mkdirs() }
         val out = File(dir, "app.apk")
         download(assetUrl, tok, out)
